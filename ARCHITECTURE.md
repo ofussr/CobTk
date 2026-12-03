@@ -1,177 +1,75 @@
 # CobTk architecture
 
-CobTk is a thin interoperability layer rather than a GUI renderer of its own.
-Tk remains responsible for windows, native events, widget drawing, layout, and
-theme integration.
+CobTk is a thin interoperability layer, not a GUI renderer. Tk and ttk own
+widget drawing, geometry, event dispatch and native window integration.
 
 ## Layers
 
-### 1. Application code
+1. GnuCOBOL application: public `CTK-*` calls and copybook constants.
+2. COBOL facade (`src/cobtk-api.cob`): stable call signatures, explicit ABI,
+   conversion of creation results into status and output handle.
+3. C bridge (`src/cobtk.c`): one Tcl interpreter, active widget registry,
+   command events, text/state operations and diagnostics.
+4. Tcl/Tk: native windows, thematic widgets, layout and event loop.
 
-A GnuCOBOL application uses public entry points such as:
+The bridge uses Tcl object commands rather than concatenating application text
+into Tcl scripts. The Windows portable bootstrap is a fixed internal Tcl script;
+it derives resource paths from the executable, not caller text.
 
-```text
-CTK-INIT
-CTK-LABEL
-CTK-BUTTON
-CTK-GRID
-CTK-GET-TEXT
-CTK-NEXT-EVENT
-```
+## Widget registry and hierarchy
 
-The application includes `copybooks/cobtk.cpy` for status constants and common
-event-loop fields.
+Root ID 0 is reserved as a parent. Active widget records hold an integer ID,
+widget type and Tk path. A dynamically resized sorted array is searched by
+binary search. IDs increase monotonically across initialization cycles, so stale
+handles cannot alias another widget. The array grows with peak simultaneous
+widgets; it is bounded by available memory and the signed integer ID range.
 
-### 2. COBOL facade
+Child paths incorporate their parent's path, e.g. `.ctk1.ctk2`. A Frame can
+contain other widgets and frames; the four legacy creation functions select
+the root implicitly. Tk DestroyNotify removes active records and associated
+per-widget variables, including when a parent is destroyed. Shutdown releases
+all remaining records and queued events.
 
-`src/cobtk-api.cob` defines the public `ENTRY` points. It has two jobs:
+## Events
 
-- present COBOL-friendly call signatures;
-- forward arguments to the C bridge using an explicit and predictable ABI.
+Tk button/checkbutton callbacks invoke `cobtk_emit` with event ID and widget ID.
+The bridge stores records in a dynamically allocated singly linked FIFO queue.
+The extended API exposes event ID, source ID, type, running flag and status;
+the legacy API returns only event ID and running flag. The loop invokes
+`Tcl_DoOneEvent(TCL_ALL_EVENTS)` until a queued event exists or Tk closes.
+Queued events retain historical source IDs and can outlive widgets. The model
+is single-threaded; do not call the runtime from other threads.
 
-The facade deliberately prevents application code from depending on the
-internal C function names.
+## Strings, state and errors
 
-### 3. C bridge
+COBOL passes addresses plus explicit lengths, not C strings. Output functions
+return required byte counts and never truncate silently. Text is UTF-8; the
+caller owns the buffers and must provide correct lengths. Entry and Checkbutton
+use dedicated Tcl variables to keep programmatic and GUI state consistent.
+Failures save a diagnostic independent of the current Tcl result; success does
+not overwrite it. Shutdown clears diagnostics and frees runtime resources.
 
-`src/cobtk.c` embeds Tcl and Tk and translates public operations into Tcl object
-commands.
+## Build and portable distribution
 
-The bridge owns:
+The C bridge is linked with the COBOL facade into each executable. Windows
+builds use MSYS2 UCRT64 with GCC, GnuCOBOL and Tcl/Tk; `pkg-config` supplies
+Tk compile and link options. The source remains in one C module for now.
 
-- the `Tcl_Interp` instance;
-- the current widget-ID allocator;
-- the widget-type registry;
-- the pending command event;
-- conversion between explicit COBOL string lengths and Tcl objects.
+`package.sh` stages executable files, recursively scans PE imports using
+`objdump`, copies non-system runtime DLLs from the same UCRT64 prefix and copies
+matching script libraries. It fails on unresolved dependencies. The layout is
+`bin/` next to `lib/`, with a `.cobtk-portable` marker in the bundle root. On
+Windows, if that marker exists two levels above the executable, the bridge
+sets Tcl/Tk library paths before initialization and refuses missing bootstrap
+scripts. Without a marker the usual installed-runtime behavior is retained.
 
-Tk commands are constructed with `Tcl_Obj` values rather than concatenated Tcl
-source strings. This avoids ordinary Tcl quoting problems for widget text.
+The portable smoke test relocates the bundle and launches the integration test
+with a restricted Windows-only PATH. This is not a substitute for testing on a
+clean Windows installation. The PE import scan does not discover arbitrary
+runtime-loaded plugins. See PORTABLE.md for details.
 
-### 4. Tcl/Tk
+## Future direction
 
-Tk and ttk create and manage the actual interface. The current bridge uses ttk
-widgets for labels, buttons, entries, and checkbuttons, while root-window and
-layout operations use normal Tk commands.
-
-## Widget IDs
-
-Application code never manipulates Tk path names directly. CobTk allocates an
-integer ID and maps it to an internal path of the form:
-
-```text
-.ctk1
-.ctk2
-.ctk3
-...
-```
-
-The C bridge keeps the widget type for each ID so operations such as
-`CTK-GET-TEXT` can choose the correct Tk command for an `Entry` versus a widget
-with a `-text` option.
-
-The current registry contains 4096 slots and reserves ID `0`, giving a maximum
-of 4095 allocated IDs during one runtime session. Destroyed IDs are invalidated
-but are not yet recycled.
-
-## Event flow
-
-Buttons and checkbuttons receive an application-defined integer event ID during
-creation.
-
-For example:
-
-```text
-1. COBOL calls CTK-BUTTON with event ID 1001
-2. the facade calls ctk_create_button
-3. the C bridge creates a ttk::button
-4. its Tk -command invokes the internal cobtk_emit command
-5. the user clicks the button
-6. Tk executes cobtk_emit 1001
-7. the bridge stores event ID 1001
-8. CTK-NEXT-EVENT returns to COBOL
-9. the application handles 1001 in EVALUATE or other COBOL logic
-```
-
-This keeps application behavior in COBOL rather than requiring Tcl callback
-scripts.
-
-## Event loop
-
-`ctk_next_event` repeatedly calls `Tcl_DoOneEvent(TCL_ALL_EVENTS)` until a CobTk
-command event is emitted or no Tk windows remain.
-
-The public API therefore exposes an event-polling model that fits ordinary
-COBOL control flow:
-
-```cobol
-perform until CTK-RUNNING = CTK-FALSE
-    call "CTK-NEXT-EVENT" ...
-    evaluate CTK-EVENT
-        ...
-    end-evaluate
-end-perform
-```
-
-This is intentionally different from attempting to reproduce callback objects,
-closures, or language-specific constructs from Python GUI libraries.
-
-## String boundary
-
-COBOL fixed-width strings are not assumed to be NUL-terminated. CobTk therefore
-passes every string as:
-
-```text
-address + explicit byte length
-```
-
-The C bridge creates Tcl string objects with that exact length. Text read back
-from Tk is copied into a caller-supplied COBOL buffer, and the actual byte
-length is returned separately.
-
-The current public facade uses a 4096-byte linkage buffer and does not perform
-code-page conversion. UTF-8 is therefore the intended text representation at
-the Tcl boundary.
-
-## Build model
-
-The current Windows/MSYS2 build is intentionally minimal:
-
-```text
-src/cobtk.c
-    -> GCC
-    -> build/cobtk.o
-
-application.cob + src/cobtk-api.cob + build/cobtk.o
-    -> GnuCOBOL / GCC linker
-    -> application.exe
-```
-
-Tcl/Tk include and linker flags come from:
-
-```bash
-pkg-config --cflags tk
-pkg-config --libs tk
-```
-
-The bridge is currently linked directly into each executable. A future release
-may provide a reusable shared library once the public ABI is stable enough to
-make that worthwhile.
-
-## Design direction
-
-CobTk is not intended to duplicate Tk internally. The project should stay a
-small COBOL-oriented layer over Tcl/Tk and expose additional Tk functionality
-only where it can be represented cleanly in COBOL.
-
-Likely future areas include:
-
-- additional ttk widgets;
-- richer `grid` and `pack` options;
-- multiple top-level windows;
-- keyboard and mouse bindings;
-- timers;
-- dialogs and menus;
-- ttk styling and themes;
-- a richer event structure than a single integer command ID;
-- portable build support outside MSYS2 UCRT64.
+Separate core modules as the API grows; add layout options, toplevel windows,
+widgets, general event bindings, styling and themes, dialogs, portable build
+support, installed library packaging and CI. The current API is experimental.
